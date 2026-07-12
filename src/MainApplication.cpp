@@ -140,8 +140,7 @@ void MainApplication::captureScreen(int screen) {
     if (config().operationMode != OperationMode::PresentMirror) return; // not used in this mode
     if (m_state.config.captureMonitor != screen && static_cast<int>(m_state.monitors.size()) > screen) {
         m_state.config.captureMonitor = screen;
-        if (m_state.duplicationStatus == DuplicationStatus::Live && m_duplicationController)
-            m_duplicationController->restart();
+        if (m_duplicationController) m_duplicationController->restart();
         updateScreenRect(m_state.monitors[m_state.config.captureMonitor].info.monitorRect);
     }
 }

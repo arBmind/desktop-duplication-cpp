@@ -1,5 +1,7 @@
 #include "RenderThread.h"
 
+#include "meta/void_coroutine.h"
+
 namespace deskdup {
 
 RenderThread::RenderThread(Config const &config)
@@ -12,26 +14,27 @@ RenderThread::~RenderThread() {
 void RenderThread::start() {
     if (m_stdThread) return; // already started
     m_threadLoop.enableAwaitAlerts();
-    m_stdThread.emplace([this] {
-        m_thread = win32::Thread::fromCurrent();
-        m_threadLoop.run();
-    });
+    m_stdThread.emplace([this] { m_threadLoop.run(); });
+    m_thread = win32::Thread::fromStd(*m_stdThread);
 }
 
 void RenderThread::stop() {
-    m_thread.queueUserApc([this]() { m_threadLoop.quit(); });
+    [](RenderThread &self) -> void {
+        co_await resumeOn(self.m_thread);
+        self.m_threadLoop.quit();
+    }(*this);
     m_stdThread.reset();
+    m_thread = win32::Thread{};
 }
 
 void RenderThread::reset() {
-    m_thread.queueUserApc([this]() {
-        if (m_hasFrameHandle) {
-            uninstallNextFrame();
-        }
-        m_windowRenderer.reset();
-        m_hasFrameRendered = false;
-        m_isDirty = false;
-    });
+    co_await resumeOn(m_thread);
+    if (m_hasFrameHandle) {
+        uninstallNextFrame();
+    }
+    m_windowRenderer.reset();
+    m_hasFrameRendered = false;
+    m_isDirty = false;
 }
 
 void RenderThread::renderFrame() {
@@ -45,6 +48,28 @@ void RenderThread::renderFrame() {
     if (!m_hasFrameHandle) {
         installNextFrame();
     }
+}
+
+void RenderThread::initializeRenderer(WindowRenderer::InitArgs initArgs) {
+    co_await resumeOn(m_thread);
+    m_windowRenderer.init(std::move(initArgs));
+}
+
+void RenderThread::resizeWindow(Dimension dimension) {
+    co_await resumeOn(m_thread);
+    m_windowRenderer.resize(dimension);
+    updated();
+}
+
+void RenderThread::zoomOutput(float zoom) {
+    co_await resumeOn(m_thread);
+    m_windowRenderer.zoomOutput(zoom);
+    updated();
+}
+
+void RenderThread::updateOffset(Vec2f offset) {
+    co_await resumeOn(m_thread);
+    m_windowRenderer.updateOffset(offset);
 }
 
 void RenderThread::updated() {

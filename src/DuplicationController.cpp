@@ -4,6 +4,8 @@
 #include "Model.h"
 #include "renderer.h"
 
+#include <meta/void_coroutine.h>
+
 namespace deskdup {
 namespace {
 
@@ -31,14 +33,16 @@ DuplicationController::DuplicationController(const Args &args)
     , m_outputWindow{args.outputWindow}
     , m_renderWindow{m_windowClass.createWindow(
           createWindowConfig(m_outputWindow, m_controller.config().outputRect().dimension))}
-    , m_renderThread{renderThreadConfig(m_controller.operatonModeLens())}
-    , m_captureThread{captureThreadConfig()}
+    , m_renderThread{renderThreadConfig(m_controller.operationModeLens())}
     , m_retryTimer{createRetryTimer()} {
     m_renderWindow.setCustomHandler<&DuplicationController::forwardRenderMessage>(this);
     m_renderThread.start();
 }
 
-DuplicationController::~DuplicationController() { resetOnMain(); }
+DuplicationController::~DuplicationController() {
+    resetOnMain();
+    m_renderThread.stop();
+}
 
 void DuplicationController::updateDuplicationStatus(DuplicationStatus status) {
     using enum DuplicationStatus;
@@ -50,24 +54,16 @@ void DuplicationController::updateDuplicationStatus(DuplicationStatus status) {
 
 void DuplicationController::updateOutputDimension(Dimension dimension) {
     m_renderWindow.moveClient(Rect{.topLeft = {}, .dimension = dimension});
-    m_renderThread.thread().queueUserApc([this, dimension]() {
-        m_renderThread.windowRenderer().resize(dimension);
-        m_renderThread.updated();
-    });
+    m_renderThread.resizeWindow(dimension);
     if (m_controller.state().duplicationStatus != DuplicationStatus::Live) {
         restart();
     }
 }
 
-void DuplicationController::updateOutputZoom(float zoom) {
-    m_renderThread.thread().queueUserApc([this, zoom]() {
-        m_renderThread.windowRenderer().zoomOutput(zoom);
-        m_renderThread.updated();
-    });
-}
+void DuplicationController::updateOutputZoom(float zoom) { m_renderThread.zoomOutput(zoom); }
 
 void DuplicationController::updateCaptureOffset(Vec2f offset) {
-    m_renderThread.thread().queueUserApc([this, offset]() { m_renderThread.windowRenderer().updateOffset(offset); });
+    m_renderThread.updateOffset(offset);
     if (m_controller.state().duplicationStatus != DuplicationStatus::Live) {
         restart();
     }
@@ -90,25 +86,17 @@ auto DuplicationController::renderThreadConfig(OperationModeLens lens) -> Render
     return config;
 }
 
-auto DuplicationController::captureThreadConfig() -> CaptureThread::Config {
-    auto config = CaptureThread::Config{};
-    config.threadIndex = 0;
-    config.setCallbacks(this);
-    return config;
-}
-
 void DuplicationController::startOnMain() {
-    if (m_status == Status::Paused) {
-        m_renderWindow.show();
-        m_captureThread.next();
-        updateStatusOnMain(Status::Resuming);
-        return;
-    }
-    auto canStart = [status = m_status.load()]() {
-        using enum Status;
-        switch (status) {
-        case Stopped:
+    auto canStart = [this]() {
+        switch (m_status) {
+            using enum Status;
         case Paused:
+            m_renderWindow.show();
+            updateStatusOnMain(Status::Resuming);
+            // note: trigger interrupt to read status again
+            m_captureThread.thread().queueUserApc([]() {});
+            return false;
+        case Stopped:
         case Failed: return true;
         case Starting:
         case Live:
@@ -134,23 +122,25 @@ void DuplicationController::startOnMain() {
             m_windowClass.recreateWindow(
                 m_renderWindow, createWindowConfig(m_outputWindow, m_controller.config().outputDimension));
             m_renderWindow.setCustomHandler<&DuplicationController::forwardRenderMessage>(this);
-            m_renderThread.thread().queueUserApc(
-                [this,
-                 initArgs = WindowRenderer::InitArgs{
-                     .basic =
-                         {
-                             .device = device,
-                             .deviceContext = deviceContext,
-                         },
-                     .windowHandle = m_renderWindow.handle(),
-                     .windowDimension = m_controller.config().outputDimension,
-                     .texture = m_targetTexture,
-                 }]() mutable { m_renderThread.windowRenderer().init(std::move(initArgs)); });
+            auto initArgs = [&]() -> WindowRenderer::InitArgs {
+                return {
+                    .basic =
+                        {
+                            .device = device,
+                            .deviceContext = deviceContext,
+                        },
+                    .windowHandle = m_renderWindow.handle(),
+                    .windowDimension = m_controller.config().outputDimension,
+                    .texture = m_targetTexture,
+                };
+            };
+            m_renderThread.initializeRenderer(initArgs());
             m_renderWindow.show();
 
             auto handle = renderer::getSharedHandle(m_targetTexture);
             updateStatusOnMain(Status::Starting);
             startCaptureThread(handle);
+            runCapture();
         }
         catch (const renderer::Error &e) {
             throw Expected{e.message};
@@ -216,22 +206,87 @@ void DuplicationController::updateStatusOnMain(Status status) {
     }());
 }
 
+static void sleepForCapture() {
+    const auto timeout = 1;
+    const auto alertable = true;
+    SleepEx(timeout, alertable);
+}
+
+void DuplicationController::sleepWhilePaused() {
+    while (true) {
+        auto status = m_status.load();
+        if (status != Status::Paused) break;
+        const auto timeout = status == Status::Paused ? INFINITE : 1;
+        const auto alertable = true;
+        SleepEx(timeout, alertable);
+    }
+}
+
+auto DuplicationController::setIsLiveOnMain() -> Status {
+    auto status = m_status.load();
+    if (status == Status::Starting || status == Status::Resuming) {
+        updateStatusOnMain(Status::Live);
+        return Status::Live;
+    }
+    return status;
+}
+
 void DuplicationController::startCaptureThread(HANDLE targetHandle) {
     auto deviceValue = renderer::createDevice();
     auto device = deviceValue.device;
     auto deviceContext = deviceValue.deviceContext;
 
-    auto updater_args = FrameUpdater::InitArgs{};
-    updater_args.device = device;
-    updater_args.deviceContext = deviceContext;
-    updater_args.targetHandle = targetHandle;
-    m_frameUpdater = FrameUpdater{std::move(updater_args)};
+    auto updaterArgs = FrameUpdater::InitArgs{};
+    updaterArgs.device = device;
+    updaterArgs.deviceContext = deviceContext;
+    updaterArgs.targetHandle = targetHandle;
+    m_frameUpdater = FrameUpdater{std::move(updaterArgs)};
 
-    auto threadArgs = CaptureThread::StartArgs{};
-    threadArgs.display = m_controller.operatonModeLens().captureMonitor();
-    threadArgs.device = device;
-    threadArgs.offset = m_displayRect.topLeft;
-    m_captureThread.start(std::move(threadArgs));
+    auto setupArgs = Capture::SetupArgs{};
+    setupArgs.display = m_controller.operationModeLens().captureMonitor();
+    setupArgs.device = device;
+    setupArgs.offset = m_displayRect.topLeft;
+    m_capture.setup(std::move(setupArgs));
+
+    m_captureThread.start();
+}
+
+void DuplicationController::runCapture() {
+    try {
+        co_await resumeOn(m_captureThread.thread());
+        m_capture.initialize();
+        while (true) { // note: we are on the capture thread
+            sleepWhilePaused();
+            auto optFrame = m_capture.captureUpdate();
+            if (!optFrame) {
+                sleepForCapture();
+                continue;
+            }
+            { // process captured frame on render thread and trigger update
+                auto context = m_capture.context();
+                co_await resumeOn(m_renderThread.thread());
+                m_frameUpdater->update(optFrame->frame, context);
+                m_pointerUpdater.update(optFrame->pointer, context);
+                m_renderThread.renderFrame();
+            }
+            {
+                auto status = m_status.load();
+                if (status == Status::Starting || status == Status::Resuming) {
+                    // detour to update status on main thread is required
+                    co_await resumeOn(m_mainThread);
+                    status = setIsLiveOnMain();
+                }
+                if (status != Status::Live && status != Status::Paused) {
+                    break; // we are done here
+                }
+            }
+            co_await resumeOn(m_captureThread.thread());
+            m_capture.releaseFrame();
+        }
+    }
+    catch (...) {
+        setError(std::current_exception());
+    }
 }
 
 void DuplicationController::awaitRetry() {
@@ -249,46 +304,16 @@ auto DuplicationController::forwardRenderMessage(const win32::WindowMessage &msg
 }
 
 void DuplicationController::setError(const std::exception_ptr &error) {
-    m_mainThread.queueUserApc([this, error]() {
-        try {
-            std::rethrow_exception(error);
-        }
-        catch (const Expected &e) {
-            OutputDebugStringA(e.text);
-            OutputDebugStringA("\n");
-            stopOnMain();
-            updateStatusOnMain(Status::Failed);
-            awaitRetry();
-        }
-    });
-}
-
-void DuplicationController::setFrame(CapturedUpdate &&update, const FrameContext &context, size_t threadIndex) {
-    m_renderThread.thread().queueUserApc([this, update = std::move(update), &context, threadIndex]() mutable {
-        setFrameOnRender(std::move(update), context, threadIndex);
-    });
-}
-
-void DuplicationController::setFrameOnRender(
-    CapturedUpdate &&update, const FrameContext &context, size_t /*threadIndex*/) {
-
-    // m_frameUpdaters[threadIndex].update(update.frame, context);
-    m_frameUpdater->update(update.frame, context);
-    m_pointerUpdater.update(update.pointer, context);
-    m_renderThread.renderFrame();
-
-    auto status = m_status.load();
-    if (status == Status::Live) {
-        m_captureThread.next();
+    co_await resumeOn(m_mainThread);
+    try {
+        std::rethrow_exception(error);
     }
-    else if (status == Status::Starting || status == Status::Resuming) {
-        m_mainThread.queueUserApc([this]() {
-            auto current = m_status.load();
-            if (current == Status::Starting || current == Status::Resuming) {
-                updateStatusOnMain(Status::Live);
-                m_captureThread.next();
-            }
-        });
+    catch (const Expected &e) {
+        OutputDebugStringA(e.text);
+        OutputDebugStringA("\n");
+        stopOnMain();
+        updateStatusOnMain(Status::Failed);
+        awaitRetry();
     }
 }
 

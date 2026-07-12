@@ -21,80 +21,55 @@ struct Expected {
     const char *text{};
 };
 
-/// returns the global thread handle (usable in any thread!)
-HANDLE GetCurrentThreadHandle();
-
 using win32::Point;
 using win32::Thread;
 
-/// Interaction with the Capturing Thread
-/// note: all public methods should be called by main thread!
-struct CaptureThread {
-    using SetErrorFunc = void(void *, const std::exception_ptr &);
-    using SetFrameFunc = void(void *, CapturedUpdate &&, const FrameContext &, size_t threadIndex);
+struct Capture {
+    auto context() const -> const FrameContext & { return m_context; }
 
-    struct Config {
-        size_t threadIndex{}; // identifier to this thread
-
-        SetErrorFunc *setErrorCallback{&CaptureThread::noopSetErrorCallback};
-        SetFrameFunc *setFrameCallback{&CaptureThread::noopSetFrameCallback};
-        void *callbackPtr{};
-
-        /// note: callbacks are invoked inside the CaptureThread!
-        template<class T>
-        void setCallbacks(T *p) {
-            callbackPtr = p;
-            setErrorCallback = [](void *ptr, const std::exception_ptr &exception) {
-                auto *cb = std::bit_cast<T *>(ptr);
-                cb->setError(exception);
-            };
-            setFrameCallback = [](void *ptr, CapturedUpdate &&update, const FrameContext &context, size_t threadIndex) {
-                auto *cb = std::bit_cast<T *>(ptr);
-                cb->setFrame(std::move(update), context, threadIndex);
-            };
-        }
-    };
-
-    CaptureThread(const Config &config) noexcept
-        : m_config(config) {}
-
-    ~CaptureThread();
-
-    struct StartArgs {
+    struct SetupArgs {
         int display{}; // index of the display to capture
         ComPtr<ID3D11Device> device; // device used for capturing
         Point offset{}; // offset from desktop to target coordinates
     };
-    void start(StartArgs &&args); ///< start a stopped thread
+    // stores the configuration
+    // only works while no capture is going
+    void setup(SetupArgs &&args);
 
-    void next(); ///< thread starts to capture the next frame
-    void stop(); ///< signal thread to stop and waits
+    // NOTE: all the following public methods should be called on the capture thread
+    void initialize(); //!< setup the duplication devices
+                       //! waits for the next frame or timeouts to allow alertable wait
+    auto captureUpdate() -> std::optional<CapturedUpdate>;
+    void releaseFrame(); //!< after frame was captured release it before capturing the next
+    // note: this is not a destructor to ensure that release is done on the capture thread
 
 private:
-    void capture_next();
-    void capture_stop();
-
-    void run();
-
-    void initCapture();
     void handleDeviceError(const char *text, HRESULT, std::initializer_list<HRESULT> expected);
 
-    auto captureUpdate() -> std::optional<CapturedUpdate>;
-
-    static void noopSetErrorCallback(void *, const std::exception_ptr &) {}
-    static void noopSetFrameCallback(void *, CapturedUpdate &&, const FrameContext &, size_t /*threadIndex*/) {}
-
 private:
-    Config m_config;
     int m_display{};
 
     FrameContext m_context{};
     ComPtr<ID3D11Device> m_device{};
-    Thread m_thread{};
-    bool m_keepRunning = true;
-
-    bool m_doCapture = true;
-
     ComPtr<IDXGIOutputDuplication> m_dupl;
+};
+
+/// Interaction with the Capturing Thread
+/// note: all public methods should be called by main thread!
+struct CaptureThread {
+    CaptureThread() noexcept {}
+    ~CaptureThread();
+
+    auto thread() -> Thread & { return m_thread; }
+
+    void start(); ///< start a stopped thread
+    void stop(); ///< signal thread to stop and waits
+
+private:
+    void run();
+
+private:
+    bool m_keepRunning{};
     std::optional<std::jthread> m_stdThread;
+    Thread m_thread{};
 };

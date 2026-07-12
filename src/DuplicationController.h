@@ -59,7 +59,6 @@ private:
 
 private:
     auto renderThreadConfig(OperationModeLens) -> RenderThread::Config;
-    auto captureThreadConfig() -> CaptureThread::Config;
 
     void startOnMain();
     void pauseOnMain();
@@ -67,23 +66,18 @@ private:
     void resetOnMain();
     void updateStatusOnMain(Status);
 
-    void initCaptureThread();
-    void updateCaptureStatus();
     void startCaptureThread(HANDLE targetHandle);
+    void runCapture();
     void awaitRetry();
     void retryTimeout();
 
 private:
+    void sleepWhilePaused();
+    auto setIsLiveOnMain() -> Status;
     auto forwardRenderMessage(const win32::WindowMessage &) -> win32::OptLRESULT;
 
-private:
     friend struct ::WindowRenderer;
-    friend struct ::CaptureThread;
     void setError(const std::exception_ptr &); // called on CaptureThread or RenderThread
-    void setFrame(CapturedUpdate &&, const FrameContext &, size_t threadIndex); // called on RenderThread
-
-private:
-    void setFrameOnRender(CapturedUpdate &&, const FrameContext &, size_t threadIndex);
 
 private:
     std::atomic<Status> m_status{};
@@ -96,6 +90,7 @@ private:
     WindowWithMessages m_renderWindow;
 
     RenderThread m_renderThread;
+    Capture m_capture;
     CaptureThread m_captureThread;
 
     ComPtr<ID3D11Texture2D> m_targetTexture;

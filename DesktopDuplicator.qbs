@@ -88,6 +88,7 @@ Project {
                 "fromByteSpan.h",
                 "member_method.h",
                 "scope_guard.h",
+                "void_coroutine.h",
             ]
         }
         Group {

@@ -22,9 +22,15 @@ struct RenderThread {
 
     void reset();
     void renderFrame();
-    void updated();
+
+    // following methods can be called from any thread!
+    void initializeRenderer(WindowRenderer::InitArgs);
+    void resizeWindow(Dimension);
+    void zoomOutput(float zoom);
+    void updateOffset(Vec2f offset);
 
 private:
+    void updated();
     void installNextFrame();
     void uninstallNextFrame();
 

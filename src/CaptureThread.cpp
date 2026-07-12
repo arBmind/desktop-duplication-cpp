@@ -3,6 +3,7 @@
 #include "CapturedUpdate.h"
 
 #include "meta/scope_guard.h"
+#include "meta/void_coroutine.h"
 
 namespace {
 
@@ -20,76 +21,14 @@ void setDesktop() {
 
 } // namespace
 
-auto GetCurrentThreadHandle() -> HANDLE {
-    HANDLE output{};
-    const auto process = GetCurrentProcess();
-    const auto thread = GetCurrentThread();
-    const auto desiredAccess = 0;
-    const auto inheritHandle = false;
-    const auto options = DUPLICATE_SAME_ACCESS;
-    const auto success = DuplicateHandle(process, thread, process, &output, desiredAccess, inheritHandle, options);
-    if (!success) throw Unexpected{"could not get thread handle"};
-    return output;
-}
-
-CaptureThread::~CaptureThread() {
-    if (m_stdThread) stop();
-}
-
-void CaptureThread::start(StartArgs &&args) {
-    if (m_stdThread) return; // already started
+void Capture::setup(SetupArgs &&args) {
     m_display = args.display;
     m_device = std::move(args.device);
     m_context.offset = args.offset;
-    m_keepRunning = true;
-    m_doCapture = true;
-    m_stdThread.emplace([this] { run(); });
 }
 
-void CaptureThread::next() {
-    m_thread.queueUserApc([this]() { capture_next(); });
-}
-
-void CaptureThread::stop() {
-    m_thread.queueUserApc([this]() { capture_stop(); });
-    m_stdThread.reset();
-}
-
-void CaptureThread::capture_next() {
-    m_dupl->ReleaseFrame();
-    m_doCapture = true;
-}
-
-void CaptureThread::capture_stop() { m_keepRunning = false; }
-
-void CaptureThread::run() {
-    m_thread = Thread::fromCurrent();
-    try {
-        setDesktop();
-        initCapture();
-        while (m_keepRunning) {
-            if (m_doCapture) {
-                auto frame = captureUpdate();
-                if (frame) {
-                    m_config.setFrameCallback(m_config.callbackPtr, std::move(*frame), m_context, m_config.threadIndex);
-                    m_doCapture = false;
-                }
-            }
-            const auto timeout = m_doCapture ? 1 : INFINITE;
-            const auto alertable = true;
-            SleepEx(timeout, alertable);
-        }
-    }
-    catch (...) {
-        m_config.setErrorCallback(m_config.callbackPtr, std::current_exception());
-        while (m_keepRunning) {
-            const auto alertable = true;
-            SleepEx(INFINITE, alertable);
-        }
-    }
-}
-
-void CaptureThread::initCapture() {
+void Capture::initialize() {
+    setDesktop();
     auto dxgiDevice = ComPtr<IDXGIDevice>{};
     auto dxResult = m_device.As(&dxgiDevice);
     if (IS_ERROR(dxResult)) throw Unexpected{"Failed to get IDXGIDevice from device"};
@@ -123,18 +62,7 @@ void CaptureThread::initCapture() {
     }
 }
 
-void CaptureThread::handleDeviceError(const char *text, HRESULT result, std::initializer_list<HRESULT> expected) {
-    if (m_device) {
-        const auto reason = m_device->GetDeviceRemovedReason();
-        if (S_OK != reason) throw Expected{text};
-    }
-    for (const auto cand : expected) {
-        if (result == cand) throw Expected{text};
-    }
-    throw Unexpected{text};
-}
-
-auto CaptureThread::captureUpdate() -> std::optional<CapturedUpdate> {
+auto Capture::captureUpdate() -> std::optional<CapturedUpdate> {
     auto result = std::optional<CapturedUpdate>{};
     const auto time = 10;
     auto resource = ComPtr<IDXGIResource>{};
@@ -184,4 +112,45 @@ auto CaptureThread::captureUpdate() -> std::optional<CapturedUpdate> {
         // assert(size_required_dummy == frame.pointer_data.size());
     }
     return update;
+}
+
+void Capture::releaseFrame() { m_dupl->ReleaseFrame(); }
+
+void Capture::handleDeviceError(const char *text, HRESULT result, std::initializer_list<HRESULT> expected) {
+    if (m_device) {
+        const auto reason = m_device->GetDeviceRemovedReason();
+        if (S_OK != reason) throw Expected{text};
+    }
+    for (const auto cand : expected) {
+        if (result == cand) throw Expected{text};
+    }
+    throw Unexpected{text};
+}
+
+CaptureThread::~CaptureThread() {
+    if (m_stdThread) stop();
+}
+
+void CaptureThread::start() {
+    if (m_stdThread) return; // already started
+    m_keepRunning = true;
+    m_stdThread.emplace([this] { run(); });
+    m_thread = Thread::fromStd(*m_stdThread);
+}
+
+void CaptureThread::stop() {
+    [](CaptureThread &self) -> void {
+        co_await resumeOn(self.m_thread);
+        self.m_keepRunning = false;
+    }(*this);
+    m_stdThread.reset();
+    m_thread = Thread{};
+}
+
+void CaptureThread::run() {
+    while (m_keepRunning) {
+        const auto timeout = INFINITE;
+        const auto alertable = true;
+        SleepEx(timeout, alertable);
+    }
 }
